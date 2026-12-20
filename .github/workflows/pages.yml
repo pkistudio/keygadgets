@@ -1,12 +1,6 @@
 name: Pages and GitHub Release
 
 on:
-  push:
-    branches:
-      - main
-  pull_request:
-    branches:
-      - main
   workflow_dispatch:
   workflow_call:
     inputs:
@@ -14,6 +8,19 @@ on:
         description: Exact committed version supplied by the confirmed recovery workflow
         required: true
         type: string
+    outputs:
+      version:
+        value: ${{ jobs.build.outputs.version }}
+      previous:
+        value: ${{ jobs.build.outputs.previous }}
+      release-url:
+        value: ${{ jobs.publish.outputs.release-url }}
+      npm-id:
+        value: ${{ jobs.build.outputs.npm-id }}
+      integrity:
+        value: ${{ jobs.build.outputs.integrity }}
+      commit:
+        value: ${{ jobs.build.outputs.commit }}
 
 permissions:
   contents: read
@@ -31,6 +38,9 @@ jobs:
       previous: ${{ steps.stage.outputs.previous }}
       sha: ${{ steps.stage.outputs.sha }}
       id: ${{ steps.stage.outputs.artifact-id }}
+      npm-id: ${{ steps.npm.outputs.artifact-id }}
+      integrity: ${{ steps.npm.outputs.integrity }}
+      commit: ${{ steps.npm.outputs.commit }}
     steps:
       - name: Check out the exact revision
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -90,10 +100,17 @@ jobs:
 
       - name: Stage only the tested site
         id: stage
-        uses: pkistudio/managedrules/actions/stage-pages@b0d0afed689fecef0dbf9fd2de02c15ed8d0c606
+        uses: pkistudio/managedrules/actions/stage-pages@b75585e17d2d43f8e3ee515fa87e519f799f294f
         with:
           site: dist
           base-sha: ${{ github.event.before || github.event.pull_request.base.sha || '' }}
+
+      - name: Preserve the tested npm package
+        id: npm
+        if: github.event_name == 'push' || github.event_name == 'pull_request'
+        uses: pkistudio/managedrules/actions/stage-npm@b75585e17d2d43f8e3ee515fa87e519f799f294f
+        with:
+          version: ${{ steps.stage.outputs.version }}
 
   publish:
     name: PKI Studio
@@ -103,7 +120,7 @@ jobs:
       contents: write
       pages: write
       id-token: write
-    uses: pkistudio/managedrules/.github/workflows/pages-release.yml@b0d0afed689fecef0dbf9fd2de02c15ed8d0c606
+    uses: pkistudio/managedrules/.github/workflows/pages-release.yml@b75585e17d2d43f8e3ee515fa87e519f799f294f
     with:
       product: Key-Gadgets
       standalone: false
