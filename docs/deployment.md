@@ -2,7 +2,7 @@
 
 ## GitHub Pages
 
-`.github/workflows/pages.yml` checks pull requests without publishing. Pushes
+`npm-publish.yml` calls `pages.yml` to validate pull requests without publishing. Pushes
 to `main` and manual Pages runs on `main` deploy the validated site. The build job installs from the lockfile, audits
 dependencies, runs unit and policy tests, performs strict TypeScript checking,
 builds the production application, runs the Chromium acceptance suite, checks
@@ -17,8 +17,9 @@ The expected site is:
 https://pkistudio.github.io/keygadgets/
 ```
 
-A version increase on `main` also publishes a GitHub Release after successful
-verification of that exact commit. The same version deploys Pages only.
+After verifying that exact commit, a version increase on `main` publishes
+the GitHub Release, verifies its downloads and publishes the tested npm
+package. The same version deploys Pages only.
 See [release instructions](#automatic-publication).
 
 Pages uses GitHub's short-lived workflow token and OIDC, as required by
@@ -29,24 +30,16 @@ Source** set to **GitHub Actions**. The `github-pages` environment must allow
 
 ## GitHub authentication
 
-Allow the GitHub-owned actions used by the workflows and the commit-pinned
-`pkistudio/managedrules/actions/stage-pages` action and
-`pkistudio/managedrules/.github/workflows/pages-release.yml` workflow.
-Update both pins together after review. A PR can only build and package.
-The deployment job needs `contents: read`, `pages: write` and `id-token: write`.
-Only the release job uses `contents: write` to publish the tag and release.
-The automatic path uses the job's scoped token and needs no personal access
-token. The separate npm workflow uses OIDC for Trusted Publishing.
+Allow the GitHub-owned actions and the commit-pinned `pkistudio/managedrules`
+workflow `.github/workflows/pages-release.yml` and actions `stage-pages`,
+`stage-npm` and `publish-npm`. Review and update all pins together.
+Pull requests can only validate and package. The Pages job uses `pages: write`
+and OIDC. Only the GitHub Release job uses `contents: write`. The npm job has
+`contents: read` and `id-token: write`, runs in the `npm` environment, and
+uses Trusted Publishing. The automatic path needs no personal access token.
 
-The separate npm workflow can still use the optional `KEYGADGETS_GH_TOKEN`
-repository secret for GitHub access. A repository secret is never automatically
-available to the local shell. Use `gh` with an authorized account when
-dispatching recovery or npm publication. Keep credentials out of source control.
-
-A GitHub token cannot authenticate to the npm registry. npm publication uses
-Trusted Publishing through OIDC. A temporary npm publishing token stored as
-`NPM_TOKEN` in the `npm` environment is reserved for an initial bootstrap when
-Trusted Publishing has not been configured, and must be removed afterward.
+Use `gh` with an authorized account for manual recovery. Keep credentials
+out of source control. The npm registry authenticates through OIDC.
 
 ## Version preparation
 
@@ -68,14 +61,16 @@ changes, then wait for the Pages deployment of that exact commit to succeed.
 
 ## Automatic publication
 
-**Pages and GitHub Release** (`pages.yml`) handles the complete sequence.
+**Pages, GitHub Release and npm** (`npm-publish.yml`) calls `pages.yml` and
+continues to npm after successful verification.
 
 | Event | Result |
 | --- | --- |
-| Pull request to `main` | Validate the site and inspect the `pki-downloads-*` artifact. No publication. |
+| Pull request to `main` | Validate the site and inspect `pki-downloads-*` and `npm-package-*`. No publication. |
 | Push to `main` with the same version | Deploy and verify Pages only. |
-| Push to `main` with a higher stable version | Verify Pages, publish the GitHub Release and check the public downloads. |
+| Push to `main` with a higher stable version | Verify Pages, publish and verify the GitHub Release, then publish and verify npm. |
 | Manual run of `pages.yml` on `main` | Redeploy and verify Pages only. |
+| Manual run of `npm-publish.yml` on `main` | Confirm `NPM_RELEASE` for npm-only recovery of an existing release. |
 
 The build checks version markers against `package.json`. The workflow compares
 that version with the version at the commit before the push. It rejects a
@@ -91,7 +86,8 @@ generated notes, a link to Pages, `Key-Gadgets-offline.zip` and `SHA256SUMS.txt`
 The ZIP preserves the site layout and includes a checksum manifest and
 `README-offline.txt`. Extract it and follow the local server instructions.
 The workflow checks the draft assets before publishing and downloads them again
-to verify their bytes. npm publication remains a separate operation.
+to verify their bytes. Only then can the npm job publish the staged tarball.
+It checks the registry integrity, public download and `latest` tag.
 
 ## Recovery
 
@@ -107,28 +103,71 @@ A matching draft can resume missing uploads. A matching published release is
 verified without edits. Conflicting tags, drafts, commits or assets stop the
 run. Never move a published tag. Correct a published build with a new version.
 
-## Publish to npm
+## npm publishing
 
-Create an environment named `npm`. For the first publication, add a temporary
-npm publishing token to that environment as `NPM_TOKEN`, then run **Actions →
-Publish to npm → Run workflow** with:
+The existing public package `@pkistudio/keygadgets` uses
+[Trusted Publishing](https://docs.npmjs.com/trusted-publishers/) through GitHub
+Actions. Review the package settings as an npm maintainer before the next
+version increase.
 
-- the published GitHub Release version, or leave it blank for the latest;
-- authentication `token-bootstrap`;
-- confirmation `NPM_RELEASE`.
+| Trusted publisher setting | Value |
+| --- | --- |
+| Provider | GitHub Actions |
+| Organization or user | `pkistudio` |
+| Repository | `keygadgets` |
+| Workflow filename | `npm-publish.yml` |
+| Environment name | `npm` |
+| Allowed action | `npm publish` |
 
-After the package exists on npm, configure npm Trusted Publishing for:
+In GitHub, open **Settings → Environments → npm → Deployment branches and
+tags**. Select **Selected branches and tags** and add only the **Branch**
+`main`. Leave tag rules empty. Keep the environment free of manual gates for
+unattended delivery. Both automatic and recovery jobs run from `main`.
 
-- GitHub organization: `pkistudio`
-- repository: `keygadgets`
-- workflow: `npm-publish.yml`
-- environment: `npm`
+Use a GitHub-hosted runner and OIDC. No npm secret is required. Revoke obsolete
+bootstrap credentials after confirming the trusted publisher. When adding a
+new publisher, check npm's activation deadline and make the first authorized
+publication within that window. npm automatically generates provenance for
+eligible public repositories. For a private repository, provenance is not generated.
 
-Remove `NPM_TOKEN` after bootstrap. Subsequent publications use authentication
-`trusted`; GitHub exchanges the workflow's OIDC identity for short-lived npm
-credentials. The workflow accepts only a published, stable GitHub Release,
-checks package and lockfile versions, rejects an existing npm version, reruns
-the complete validation suite, publishes, and verifies registry availability.
+### Automatic publication
+
+Merge the reviewed, synchronized `X.Y.Z` increase into `main`. The product's
+`npm-publish.yml` calls `pages.yml`. The read-only build tests and packs the
+product once for delivery, retaining the tarball as `npm-package-*`. Pull
+requests only validate artifacts. An unchanged version updates Pages only.
+
+After verifying Pages, the release tag and the public downloads, the same run
+starts a separate job in the `npm` environment. This job verifies the exact
+release commit, package name, version, repository and SHA-512. It publishes
+the staged tarball with lifecycle scripts disabled and compares the public
+package download, registry integrity and `latest` tag with the tested build.
+See the [shared actions](https://github.com/pkistudio/managedrules/blob/main/docs/npm-release.md).
+
+### npm-only recovery
+
+A failed npm job leaves the existing Pages deployment and GitHub Release
+intact. Correct the cause and retry failed jobs while the artifact is available
+(seven days). For an existing, stable GitHub Release, an authorized maintainer
+can instead choose **Actions → Pages, GitHub Release and npm → Run workflow**
+on `main`. Enter the bare version (or leave blank for the latest release),
+select `trusted` and type `NPM_RELEASE` exactly.
+
+```sh
+gh workflow run npm-publish.yml --repo pkistudio/keygadgets --ref main \
+  -f version=X.Y.Z -f authentication=trusted -f confirmation=NPM_RELEASE
+```
+
+Replace `X.Y.Z` with the published tag. Recovery verifies and rebuilds that
+tag in a read-only job before the privileged job runs. It does not change
+Pages, tags or GitHub Releases. A matching version already at `latest` is
+verified without a second upload. A conflicting tarball, a newer published
+version or an unexpected dist-tag requires investigation. Never overwrite an
+existing version. Check the workflow summary and verify the public metadata.
+
+```sh
+npm view @pkistudio/keygadgets@latest version dist.integrity --registry=https://registry.npmjs.org/
+```
 
 ## Local verification
 

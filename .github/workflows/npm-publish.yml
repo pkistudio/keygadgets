@@ -1,140 +1,100 @@
-name: Publish to npm
-
-run-name: Publish ${{ inputs.version || 'latest GitHub Release' }} to npm
+name: Pages, GitHub Release and npm
 
 on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
   workflow_dispatch:
     inputs:
       version:
-        description: Optional existing GitHub Release version (X.Y.Z, without a v prefix)
+        description: Existing stable GitHub Release (X.Y.Z). Leave blank for the latest.
         required: false
         type: string
       authentication:
-        description: Use trusted publishing normally; token bootstrap is only for the first publication
+        description: Use npm Trusted Publishing for recovery
+        type: choice
         required: true
         default: trusted
-        type: choice
-        options:
-          - trusted
-          - token-bootstrap
+        options: [trusted]
       confirmation:
-        description: Type NPM_RELEASE to confirm publication to npmjs.com
+        description: Type NPM_RELEASE to retry npm publication only
         required: true
         type: string
 
 permissions:
   contents: read
-  id-token: write
 
 concurrency:
-  group: keygadgets-npm-publish
+  group: pkistudio-delivery-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
-  publish:
-    name: Publish @pkistudio/keygadgets
-    runs-on: ubuntu-latest
-    environment:
-      name: npm
-      url: https://www.npmjs.com/package/@pkistudio/keygadgets
+  delivery:
+    name: Pages and release
+    if: github.event_name == 'push' || github.event_name == 'pull_request'
+    # This is the upper bound for the called jobs. PRs only run read-only checks.
+    permissions:
+      contents: write
+      pages: write
+      id-token: write
+    uses: ./.github/workflows/pages.yml
+    with:
+      release_version: ''
+
+  recover:
+    name: Verify an existing release for npm recovery
+    if: >-
+      github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
+      github.repository == 'pkistudio/keygadgets'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.release.outputs.version }}
+      release-url: ${{ steps.release.outputs.url }}
+      npm-id: ${{ steps.npm.outputs.artifact-id }}
+      integrity: ${{ steps.npm.outputs.integrity }}
+      commit: ${{ steps.npm.outputs.commit }}
     steps:
-      - name: Confirm npm publication intent
+      - name: Require confirmation and an existing stable GitHub Release
+        id: release
         env:
-          CONFIRMATION: ${{ inputs.confirmation }}
-        run: |
-          if [ "$CONFIRMATION" != "NPM_RELEASE" ]; then
-            echo "npm publication confirmation must be exactly NPM_RELEASE." >&2
-            exit 1
-          fi
-
-      - name: Resolve an existing stable GitHub Release
-        id: version
-        env:
-          GH_TOKEN: ${{ secrets.KEYGADGETS_GH_TOKEN || github.token }}
+          GH_TOKEN: ${{ github.token }}
           REQUESTED_VERSION: ${{ inputs.version }}
+          CONFIRMATION: ${{ inputs.confirmation }}
+          AUTHENTICATION: ${{ inputs.authentication }}
         run: |
+          if [ "$CONFIRMATION" != "NPM_RELEASE" ] || [ "$AUTHENTICATION" != "trusted" ]; then
+            echo "Recovery requires NPM_RELEASE and Trusted Publishing." >&2
+            exit 1
+          fi
+          stable='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+          args=()
           if [ -n "$REQUESTED_VERSION" ]; then
-            release_json="$(gh release view "$REQUESTED_VERSION" --repo "$GITHUB_REPOSITORY" \
-              --json tagName,isDraft,isPrerelease)"
-          else
-            release_json="$(gh release view --repo "$GITHUB_REPOSITORY" \
-              --json tagName,isDraft,isPrerelease)"
+            [[ "$REQUESTED_VERSION" =~ $stable ]] || exit 1
+            args+=("$REQUESTED_VERSION")
           fi
+          release="$(gh release view "${args[@]}" --repo "$GITHUB_REPOSITORY" --json tagName,isDraft,isPrerelease,url)"
+          version="$(jq -er 'select(.isDraft == false and .isPrerelease == false) | .tagName' <<< "$release")"
+          url="$(jq -er .url <<< "$release")"
+          [[ "$version" =~ $stable ]]
+          [[ -z "$REQUESTED_VERSION" || "$REQUESTED_VERSION" == "$version" ]]
+          [[ "$url" == "https://github.com/$GITHUB_REPOSITORY/releases/tag/$version" ]]
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "url=$url" >> "$GITHUB_OUTPUT"
 
-          publish_version="$(jq -r .tagName <<<"$release_json")"
-          is_draft="$(jq -r .isDraft <<<"$release_json")"
-          is_prerelease="$(jq -r .isPrerelease <<<"$release_json")"
-
-          if [[ ! "$publish_version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
-            echo "GitHub Release tag must use X.Y.Z without a v prefix: $publish_version" >&2
-            exit 1
-          fi
-          if [ "$is_draft" != "false" ] || [ "$is_prerelease" != "false" ]; then
-            echo "Only a published stable GitHub Release can be published to npm." >&2
-            exit 1
-          fi
-          if [ -n "$REQUESTED_VERSION" ] && [ "$REQUESTED_VERSION" != "$publish_version" ]; then
-            echo "Requested version does not match the GitHub Release tag." >&2
-            exit 1
-          fi
-
-          echo "publish_version=$publish_version" >> "$GITHUB_OUTPUT"
-          echo "npm package: @pkistudio/keygadgets@$publish_version" >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Check out the GitHub Release tag
-        uses: actions/checkout@v6
+      - name: Check out the exact release tag
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          ref: ${{ steps.version.outputs.publish_version }}
-          fetch-depth: 0
-          token: ${{ secrets.KEYGADGETS_GH_TOKEN || github.token }}
+          ref: refs/tags/${{ steps.release.outputs.version }}
+          persist-credentials: false
 
-      - name: Set up Node.js and npm registry
-        uses: actions/setup-node@v6
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: 24
-          registry-url: https://registry.npmjs.org
           package-manager-cache: false
-
-      - name: Install an OIDC-capable npm CLI
-        run: npm install --global npm@11.19.0
-
-      - name: Verify package identity and version
-        env:
-          PUBLISH_VERSION: ${{ steps.version.outputs.publish_version }}
-        run: |
-          node - <<'NODE'
-          const packageJson = require('./package.json');
-          const packageLock = require('./package-lock.json');
-          const expectedVersion = process.env.PUBLISH_VERSION;
-
-          if (packageJson.name !== '@pkistudio/keygadgets') {
-            throw new Error(`unexpected package name: ${packageJson.name}`);
-          }
-          if (packageJson.version !== expectedVersion) {
-            throw new Error(`package version ${packageJson.version} does not match ${expectedVersion}`);
-          }
-          if (packageLock.version !== expectedVersion || packageLock.packages[''].version !== expectedVersion) {
-            throw new Error('package-lock version does not match the GitHub Release');
-          }
-          NODE
-
-      - name: Reject an already published npm version
-        env:
-          PUBLISH_VERSION: ${{ steps.version.outputs.publish_version }}
-        run: |
-          set +e
-          view_output="$(npm view "@pkistudio/keygadgets@$PUBLISH_VERSION" version --json 2>&1)"
-          view_status=$?
-          set -e
-
-          if [ "$view_status" -eq 0 ]; then
-            echo "@pkistudio/keygadgets@$PUBLISH_VERSION is already published." >&2
-            exit 1
-          fi
-          if ! grep -q 'E404' <<<"$view_output"; then
-            echo "$view_output" >&2
-            exit "$view_status"
-          fi
 
       - name: Verify package contents
         run: |
@@ -151,41 +111,40 @@ jobs:
             exit 1
           fi
 
-      - name: Publish with npm Trusted Publishing
-        if: ${{ inputs.authentication == 'trusted' }}
-        run: npm publish --access public
+      - name: Preserve the tested release package
+        id: npm
+        uses: pkistudio/managedrules/actions/stage-npm@b75585e17d2d43f8e3ee515fa87e519f799f294f
+        with:
+          version: ${{ steps.release.outputs.version }}
 
-      - name: Bootstrap the first publication with a temporary npm token
-        if: ${{ inputs.authentication == 'token-bootstrap' }}
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: |
-          if [ -z "$NODE_AUTH_TOKEN" ]; then
-            echo "The npm environment secret NPM_TOKEN is required for token-bootstrap." >&2
-            exit 1
-          fi
-          npm publish --access public
-
-      - name: Verify npm publication
-        env:
-          PUBLISH_VERSION: ${{ steps.version.outputs.publish_version }}
-        run: |
-          published_version=""
-          for attempt in $(seq 1 20); do
-            set +e
-            published_version="$(npm view "@pkistudio/keygadgets@$PUBLISH_VERSION" version 2>/dev/null)"
-            view_status=$?
-            set -e
-
-            if [ "$view_status" -eq 0 ] && [ "$published_version" = "$PUBLISH_VERSION" ]; then
-              break
-            fi
-            if [ "$attempt" -eq 20 ]; then
-              echo "npm did not return version $PUBLISH_VERSION within five minutes." >&2
-              exit 1
-            fi
-
-            echo "npm registry metadata is not available yet (attempt $attempt/20); retrying in 15 seconds."
-            sleep 15
-          done
-          echo "Published: https://www.npmjs.com/package/@pkistudio/keygadgets/v/$PUBLISH_VERSION" >> "$GITHUB_STEP_SUMMARY"
+  publish:
+    name: Publish and verify @pkistudio/keygadgets
+    needs: [delivery, recover]
+    # Exactly one prerequisite runs. Check it explicitly and respect cancellations.
+    if: >-
+      !cancelled() && github.repository == 'pkistudio/keygadgets' && github.ref == 'refs/heads/main' &&
+      ((github.event_name == 'push' && needs.delivery.result == 'success' &&
+        needs.delivery.outputs.release-url != '' && needs.delivery.outputs.commit == github.sha &&
+        needs.delivery.outputs.previous != '' && needs.delivery.outputs.version != '' &&
+        needs.delivery.outputs.previous != needs.delivery.outputs.version) ||
+       (github.event_name == 'workflow_dispatch' && needs.recover.result == 'success' &&
+        inputs.authentication == 'trusted' && inputs.confirmation == 'NPM_RELEASE'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    environment:
+      name: npm
+      url: https://www.npmjs.com/package/@pkistudio/keygadgets
+    steps:
+      - name: Publish the verified artifact with Trusted Publishing
+        uses: pkistudio/managedrules/actions/publish-npm@b75585e17d2d43f8e3ee515fa87e519f799f294f
+        with:
+          artifact-id: ${{ needs.delivery.outputs.npm-id || needs.recover.outputs.npm-id }}
+          integrity: ${{ needs.delivery.outputs.integrity || needs.recover.outputs.integrity }}
+          commit: ${{ needs.delivery.outputs.commit || needs.recover.outputs.commit }}
+          version: ${{ needs.delivery.outputs.version || needs.recover.outputs.version }}
+          release-url: ${{ needs.delivery.outputs.release-url || needs.recover.outputs.release-url }}
+          previous: ${{ needs.delivery.outputs.previous || '' }}
+          confirmation: ${{ inputs.confirmation || '' }}
