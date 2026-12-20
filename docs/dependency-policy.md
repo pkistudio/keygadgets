@@ -17,7 +17,7 @@ The project must not:
   `@pkistudio/pkistudiojs`;
 - copy DerEditor or X.509 Gadgets implementation files into this repository;
 - use Git URLs, submodules, workspace links, or unpublished DerEditor paths;
-- checkout another PkiStudio repository in CI; or
+- check out another PkiStudio product repository in CI; or
 - retrieve runtime code or OID data from a CDN or repository URL.
 
 ## General dependencies
@@ -30,3 +30,9 @@ dependency versions and the npm lockfile make updates reviewable.
 Tests inspect `package.json`, the lockfile, source imports, CI workflows, and
 browser source. Dependency updates must be isolated and validated through the
 normal review process.
+
+## Distribution tooling
+
+The release workflow uses commit-pinned tooling from `pkistudio/managedrules`
+after product validation. It packages only the tested site and offline
+instructions. No other product checkout is needed for the build or tests.
