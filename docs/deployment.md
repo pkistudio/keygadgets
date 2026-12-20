@@ -2,8 +2,8 @@
 
 ## GitHub Pages
 
-`.github/workflows/pages.yml` deploys after every push to `main` and can also
-be started manually. The build job installs from the lockfile, audits
+`.github/workflows/pages.yml` checks pull requests without publishing. Pushes
+to `main` and manual Pages runs on `main` deploy the validated site. The build job installs from the lockfile, audits
 dependencies, runs unit and policy tests, performs strict TypeScript checking,
 builds the production application, runs the Chromium acceptance suite, checks
 the npm package contents, and verifies the local-only Content Security Policy.
@@ -17,8 +17,9 @@ The expected site is:
 https://pkistudio.github.io/keygadgets/
 ```
 
-The Release workflow refuses to release a `main` commit until that exact commit
-has a successful `github-pages` deployment.
+A version increase on `main` also publishes a GitHub Release after successful
+verification of that exact commit. The same version deploys Pages only.
+See [release instructions](#automatic-publication).
 
 Pages uses GitHub's short-lived workflow token and OIDC, as required by
 `actions/deploy-pages`; it does not use a long-lived personal access token.
@@ -28,38 +29,19 @@ Source** set to **GitHub Actions**. The `github-pages` environment must allow
 
 ## GitHub authentication
 
-`KEYGADGETS_GH_TOKEN` may be added as a repository Actions secret when a
-dedicated GitHub token is desired. A fine-grained token should be limited to
-`pkistudio/keygadgets` and have **Actions: Read and write**, **Contents: Read and
-write**, and **Deployments: Read** repository permissions. The Release and npm
-workflows prefer it for GitHub API access and authenticated checkout/tag
-operations, then fall back to the short-lived `github.token` with the explicit
-workflow permissions declared in each file.
+Allow the GitHub-owned actions used by the workflows and the commit-pinned
+`pkistudio/managedrules/actions/stage-pages` action and
+`pkistudio/managedrules/.github/workflows/pages-release.yml` workflow.
+Update both pins together after review. A PR can only build and package.
+The deployment job needs `contents: read`, `pages: write` and `id-token: write`.
+Only the release job uses `contents: write` to publish the tag and release.
+The automatic path uses the job's scoped token and needs no personal access
+token. The separate npm workflow uses OIDC for Trusted Publishing.
 
-The same token may be supplied to a trusted local or automation environment as
-the `KEYGADGETS_GH_TOKEN` environment variable to dispatch these workflows. A
-repository Actions secret is not automatically available to a local shell. Do
-not print the value or store it in the repository; pass it to `gh` only for the
-process that needs it:
-
-```sh
-if [ -z "${KEYGADGETS_GH_TOKEN:-}" ]; then
-  echo "KEYGADGETS_GH_TOKEN is required" >&2
-  exit 1
-fi
-
-GH_TOKEN="${KEYGADGETS_GH_TOKEN}" gh workflow run release.yml \
-  --repo pkistudio/keygadgets --ref main \
-  -f version=0.1.4 -f increment=patch -f confirmation=RELEASE
-
-GH_TOKEN="${KEYGADGETS_GH_TOKEN}" gh workflow run npm-publish.yml \
-  --repo pkistudio/keygadgets --ref main \
-  -f version=0.1.4 -f authentication=trusted -f confirmation=NPM_RELEASE
-```
-
-Use the version prepared and merged for the current release in place of the
-example `0.1.4`. The run URL returned by `gh workflow run` can be monitored with
-`GH_TOKEN="${KEYGADGETS_GH_TOKEN}" gh run watch RUN_ID --exit-status`.
+The separate npm workflow can still use the optional `KEYGADGETS_GH_TOKEN`
+repository secret for GitHub access. A repository secret is never automatically
+available to the local shell. Use `gh` with an authorized account when
+dispatching recovery or npm publication. Keep credentials out of source control.
 
 A GitHub token cannot authenticate to the npm registry. npm publication uses
 Trusted Publishing through OIDC. A temporary npm publishing token stored as
@@ -69,10 +51,10 @@ Trusted Publishing has not been configured, and must be removed afterward.
 ## Version preparation
 
 Version metadata must reach `main` through a normal pull request before a
-Release is created. For example:
+Release is created. Substitute the next stable version for `X.Y.Z`.
 
 ```sh
-npm run release:prepare -- 0.1.1
+npm run release:prepare -- X.Y.Z
 npm test
 npm run check
 npm run build
@@ -83,20 +65,47 @@ npm run pack:dry-run
 The preparation command updates `package.json`, `package-lock.json`,
 `src/version.ts`, and the README version marker together. Commit and merge those
 changes, then wait for the Pages deployment of that exact commit to succeed.
-The initial `0.1.0` metadata is already synchronized and does not need a
-preparation commit.
 
-## Create a GitHub Release
+## Automatic publication
 
-Run **Actions → Release → Run workflow** from `main`:
+**Pages and GitHub Release** (`pages.yml`) handles the complete sequence.
 
-- optionally enter an exact `X.Y.Z` version, without a `v` prefix;
-- otherwise select `patch`, `minor`, or `major`;
-- enter `RELEASE` as confirmation.
+| Event | Result |
+| --- | --- |
+| Pull request to `main` | Validate the site and inspect the `pki-downloads-*` artifact. No publication. |
+| Push to `main` with the same version | Deploy and verify Pages only. |
+| Push to `main` with a higher stable version | Verify Pages, publish the GitHub Release and check the public downloads. |
+| Manual run of `pages.yml` on `main` | Redeploy and verify Pages only. |
 
-The workflow checks the Pages deployment, resolves the version, verifies that
-all version markers were pre-merged, runs package validation, pushes an
-annotated version tag, and creates a stable GitHub Release.
+The build checks version markers against `package.json`. The workflow compares
+that version with the version at the commit before the push. It rejects a
+decrease. Keep the version unchanged for maintenance that needs no release.
+
+The [shared workflow](https://github.com/pkistudio/managedrules/blob/main/docs/pages-release.md)
+checks the current `main` tip before deployment and publication. It compares
+the root URL and every public file with the tested build for the exact merged
+commit in the `github-pages` environment. A mismatch blocks publication.
+
+The Git tag and release title are the bare `X.Y.Z` version. The release includes
+generated notes, a link to Pages, `Key-Gadgets-offline.zip` and `SHA256SUMS.txt`.
+The ZIP preserves the site layout and includes a checksum manifest and
+`README-offline.txt`. Extract it and follow the local server instructions.
+The workflow checks the draft assets before publishing and downloads them again
+to verify their bytes. npm publication remains a separate operation.
+
+## Recovery
+
+After correcting a failure, rerun failed jobs while the same commit is current.
+If a later push superseded a version increase, check the new tip before retrying.
+Use **Actions → Release → Run workflow** (`release.yml`) on `main` with the
+exact committed `version` and confirmation `RELEASE`. With no explicit version,
+`increment` selects `patch`, `minor` or `major` from the latest stable release.
+The result must equal the committed version. Recovery uses the same build,
+Pages verification and publication jobs.
+
+A matching draft can resume missing uploads. A matching published release is
+verified without edits. Conflicting tags, drafts, commits or assets stop the
+run. Never move a published tag. Correct a published build with a new version.
 
 ## Publish to npm
 

@@ -1,36 +1,54 @@
-name: Deploy GitHub Pages
-
-run-name: Deploy ${{ github.sha }} to GitHub Pages
+name: Pages and GitHub Release
 
 on:
   push:
     branches:
       - main
+  pull_request:
+    branches:
+      - main
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      release_version:
+        description: Exact committed version supplied by the confirmed recovery workflow
+        required: true
+        type: string
 
 permissions:
   contents: read
-  pages: write
-  id-token: write
-
-concurrency:
-  group: keygadgets-github-pages
-  cancel-in-progress: true
 
 jobs:
   build:
     name: Validate and package site
-    if: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+    if: >-
+      github.event_name == 'pull_request' ||
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      version: ${{ steps.stage.outputs.version }}
+      previous: ${{ steps.stage.outputs.previous }}
+      sha: ${{ steps.stage.outputs.sha }}
+      id: ${{ steps.stage.outputs.artifact-id }}
     steps:
-      - name: Check out repository
-        uses: actions/checkout@v6
+      - name: Check out the exact revision
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
 
       - name: Set up Node.js
-        uses: actions/setup-node@v6
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: 24
           package-manager-cache: false
+
+      - name: Require pre-merged version metadata
+        run: |
+          version="$(node -p 'require("./package.json").version')"
+          node scripts/prepare-release.mjs apply "$version"
+          git diff --exit-code
 
       - name: Install package
         run: npm ci
@@ -70,85 +88,28 @@ jobs:
           git diff --check
           git diff --exit-code
 
-      - name: Configure GitHub Pages
-        uses: actions/configure-pages@v6
-
-      - name: Upload Pages artifact
-        uses: actions/upload-pages-artifact@v5
+      - name: Stage only the tested site
+        id: stage
+        uses: pkistudio/managedrules/actions/stage-pages@b0d0afed689fecef0dbf9fd2de02c15ed8d0c606
         with:
-          path: dist
+          site: dist
+          base-sha: ${{ github.event.before || github.event.pull_request.base.sha || '' }}
 
-      - name: Retain deployed source for verification
-        uses: actions/upload-artifact@v7
-        with:
-          name: keygadgets-pages-source
-          path: dist
-          if-no-files-found: error
-          retention-days: 1
-
-  deploy:
-    name: Deploy and verify site
+  publish:
+    name: PKI Studio
     needs: build
-    runs-on: ubuntu-latest
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
-    steps:
-      - name: Download deployed source
-        uses: actions/download-artifact@v8
-        with:
-          name: keygadgets-pages-source
-          path: ${{ runner.temp }}/keygadgets-pages-source
-
-      - name: Deploy GitHub Pages artifact
-        id: deployment
-        uses: actions/deploy-pages@v5
-
-      - name: Verify published application files
-        env:
-          SITE_URL: ${{ steps.deployment.outputs.page_url }}
-        run: |
-          site_url="${SITE_URL%/}"
-          source_dir="$RUNNER_TEMP/keygadgets-pages-source"
-          download_dir="$RUNNER_TEMP/keygadgets-pages-download"
-
-          verify_site() {
-            local failed=0
-            local relative_path
-            local source_file
-            local target_file
-
-            while IFS= read -r -d '' source_file; do
-              relative_path="${source_file#"$source_dir/"}"
-              target_file="$download_dir/$relative_path"
-              mkdir -p "$(dirname "$target_file")"
-
-              if ! curl --fail --location --silent --show-error \
-                "$site_url/$relative_path?deployment=$GITHUB_SHA" \
-                --output "$target_file"; then
-                failed=1
-                continue
-              fi
-
-              if ! cmp --silent "$source_file" "$target_file"; then
-                echo "Published file does not match $relative_path." >&2
-                failed=1
-              fi
-            done < <(find "$source_dir" -type f -print0)
-
-            return "$failed"
-          }
-
-          for attempt in $(seq 1 20); do
-            if verify_site; then
-              echo "Verified: $site_url/" >> "$GITHUB_STEP_SUMMARY"
-              exit 0
-            fi
-            if [ "$attempt" -eq 20 ]; then
-              echo "GitHub Pages did not serve the deployed files within one minute." >&2
-              exit 1
-            fi
-
-            echo "Published files are not ready (attempt $attempt/20); retrying in 3 seconds."
-            sleep 3
-          done
+    # The called workflow limits PRs to read-only packaging.
+    permissions:
+      contents: write
+      pages: write
+      id-token: write
+    uses: pkistudio/managedrules/.github/workflows/pages-release.yml@b0d0afed689fecef0dbf9fd2de02c15ed8d0c606
+    with:
+      product: Key-Gadgets
+      standalone: false
+      tag-prefix: ''
+      version: ${{ needs.build.outputs.version }}
+      previous-version: ${{ needs.build.outputs.previous }}
+      requested-version: ${{ inputs.release_version || '' }}
+      index-sha256: ${{ needs.build.outputs.sha }}
+      artifact-id: ${{ needs.build.outputs.id }}

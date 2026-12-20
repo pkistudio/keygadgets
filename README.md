@@ -28,8 +28,10 @@ not retrieve remote resources or send telemetry, and its production page sets
 
 The only runtime dependencies on other PkiStudio packages are the published,
 version-pinned `@pkistudio/dereditor` and `@pkistudio/x509gadgets` packages. Key
-Gadgets does not consume source, internal paths, workflows, Git branches, or
-unpublished APIs from any PkiStudio repository.
+Gadgets does not consume source, internal paths, Git branches or
+unpublished APIs from another product repository.
+The [distribution workflow](docs/deployment.md) uses pinned PKI Studio tooling
+to verify Pages and publish a GitHub Release on version increases.
 
 DerEditor integration is isolated in `src/dereditor-adapter.ts`. The embedded
 viewer receives DER bytes and is always read-only. SubjectDN editing does not
